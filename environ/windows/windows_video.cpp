@@ -352,7 +352,7 @@ public:
     // EC_UPDATE 必须在主线程派发（tjsNativeVideoOverlay 会直接操作图层）
     void OnContinuousCallback(tjs_uint64) override
     {
-        if (!notifyEnabled)
+        if (!notifyEnabled || paused)
             return;
         if (layerMode)
         {
@@ -412,13 +412,16 @@ public:
                                  std::chrono::nanoseconds((pts - pacePts) * 100));
         while (running)
         {
-            if (seekTarget >= 0)
+            if (seekTarget >= 0 || !playing)
                 return;
-            if (paused || !playing)
+            if (paused)
             {
-                pacePts = pts;
-                paceWall = std::chrono::steady_clock::now();
-                return;
+                // 保留正在等待的帧，恢复后顺延展示时间。跳转和关闭仍可打断等待。
+                const auto start = std::chrono::steady_clock::now();
+                while (running && playing && paused && seekTarget < 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                due += std::chrono::steady_clock::now() - start;
+                continue;
             }
             now = std::chrono::steady_clock::now();
             if (now >= due)
@@ -671,6 +674,31 @@ public:
             sound->Play();
     }
 
+    void QueueFrame(int64_t ts)
+    {
+        tTJSCriticalSectionHolder lk(frameMtx);
+        // 转换像素时也可能暂停或跳转，此时不提交旧帧。
+        if (paused || !playing || seekTarget >= 0)
+            return;
+        if (frameCount >= MAX_FRAMES)
+        {
+            readIdx = (readIdx + 1) % MAX_FRAMES;
+            frameCount--;
+        }
+        VideoFrame& f = frames[writeIdx];
+        if (!f.rgba)
+            f.rgba = new uint8_t[vWidth * vHeight * 4];
+        memcpy(f.rgba, rgbaScratch.data(), vWidth * vHeight * 4);
+        f.w = vWidth;
+        f.h = vHeight;
+        f.pts = ts;
+        lastPts = ts;
+        writeIdx = (writeIdx + 1) % MAX_FRAMES;
+        frameCount++;
+        if (vFrameRateNum && vFrameRateDen)
+            pendingFrame = (int)(ts * vFrameRateNum / (10000000LL * vFrameRateDen));
+    }
+
     void DecodeThreadProc()
     {
         if (!reader)
@@ -759,30 +787,12 @@ public:
                     NV12ToRGBA(data, stride, vWidth, vHeight, rgbaScratch.data(), vWidth * 4);
                     buf->Unlock();
 
-                    tTJSCriticalSectionHolder lk(frameMtx);
-                    if (frameCount >= MAX_FRAMES)
-                    {
-                        readIdx = (readIdx + 1) % MAX_FRAMES;
-                        frameCount--;
-                    }
-                    VideoFrame& f = frames[writeIdx];
-                    if (!f.rgba)
-                        f.rgba = new uint8_t[vWidth * vHeight * 4];
-                    memcpy(f.rgba, rgbaScratch.data(), vWidth * vHeight * 4);
-                    f.w = vWidth;
-                    f.h = vHeight;
-                    f.pts = ts;
-                    lastPts = ts;
-                    writeIdx = (writeIdx + 1) % MAX_FRAMES;
-                    frameCount++;
+                    QueueFrame(ts);
                 }
                 buf->Release();
             }
             if (sample)
                 sample->Release();
-
-            if (vFrameRateNum && vFrameRateDen)
-                pendingFrame = (int)(ts * vFrameRateNum / (10000000LL * vFrameRateDen));
         }
     }
 
@@ -839,7 +849,10 @@ public:
     }
     void Pause() override
     {
-        paused = true;
+        {
+            tTJSCriticalSectionHolder lk(frameMtx);
+            paused = true;
+        }
         if (sound)
             sound->Pause();
     }
