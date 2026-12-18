@@ -295,12 +295,14 @@ void tTVPMoviePlayer::Play()
 
 void tTVPMoviePlayer::Pause()
 {
-    if (!playing_.exchange(false))
-        return;
-
     {
         tTJSUniqueLock lock(clockLock_);
+        if (!playing_.load())
+            return;
+
+        // ClockNow 只在播放中累加经过的时间，切换状态前先保存当前位置。
         basePosition_ = ClockNow();
+        playing_ = false;
         baseTick_ = TVPGetTickCount();
     }
 
