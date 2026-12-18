@@ -200,6 +200,7 @@ void BuildStream(AVStream* avStream, bool matroska, tTVPMovieStream& out)
 
         out.width = params->width;
         out.height = params->height;
+        out.pixelFormat = FromAVPixelFormat(params->format);
 
         bool forced = false;
         const double ratio = SelectAspect(avStream, forced, matroska);
@@ -580,6 +581,9 @@ bool tTVPMovieFFmpegVideoDecoder::Open(const tTVPMovieStream& stream)
     context_->coded_width = stream.width;
     context_->coded_height = stream.height;
     context_->codec_tag = stream.codecTag;
+    // 无压缩 AVI 的像素格式可能只在容器中声明，包内没有可供探测的帧头。
+    if (codec->id == AV_CODEC_ID_RAWVIDEO)
+        context_->pix_fmt = static_cast<AVPixelFormat>(ToAVPixelFormat(stream.pixelFormat));
     context_->workaround_bugs = FF_BUG_AUTODETECT;
     // 并行度由模块统一决定：wasm 上必须是 1。
     context_->thread_count = TVPMovieThreadBudget();
