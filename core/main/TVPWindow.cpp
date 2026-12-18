@@ -89,6 +89,9 @@ TVPWindow::TVPWindow()
 //---------------------------------------------------------------------------
 TVPWindow::~TVPWindow()
 {
+    for (auto* manager : LayerManagers)
+        manager->SetLayerTreeOwner(nullptr);
+
     TVPUnregisterWindowToList(this);
 
     // 任何删除路径（Invalidate / Close → delete this / 其它）都要把本窗口从
@@ -1100,12 +1103,16 @@ bool TVPWindow::WaitForVBlank(tjs_int* in_vblank, tjs_int* delayed)
 //---------------------------------------------------------------------------
 void TVPWindow::RegisterLayerManager(iTVPLayerManager* manager)
 {
+    if (auto* layerManager = dynamic_cast<tTVPLayerManager*>(manager))
+        LayerManagers.push_back(layerManager);
     if (DrawDevice)
         DrawDevice->AddLayerManager(manager);
 }
 //---------------------------------------------------------------------------
 void TVPWindow::UnregisterLayerManager(iTVPLayerManager* manager)
 {
+    LayerManagers.erase(std::remove(LayerManagers.begin(), LayerManagers.end(), manager),
+                        LayerManagers.end());
     if (DrawDevice)
         DrawDevice->RemoveLayerManager(manager);
 }

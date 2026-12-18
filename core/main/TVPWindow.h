@@ -10,6 +10,8 @@
 //---------------------------------------------------------------------------
 #pragma once
 
+#include <vector>
+
 #include "tjsNative.h"
 #include "drawable.h"
 #include "ComplexRect.h"
@@ -85,6 +87,8 @@ class TVPWindow : public iTVPLayerTreeOwner
     iTJSDispatch2* Owner = nullptr; //!< 对应的 TJS Window 对象（由脚本绑定设置）
     tTJSVariant DrawDeviceObject;   //!< Current Draw Device TJS2 Object
     iTVPDrawDevice* DrawDevice = nullptr; //!< Current Draw Device
+    // 图层可能在窗口关闭后才失效。独立于绘制设备记录反向引用。
+    std::vector<class tTVPLayerManager*> LayerManagers;
 
     tTVPRect WindowExposedRegion;
     bool WindowUpdating = false; // window is in updating
