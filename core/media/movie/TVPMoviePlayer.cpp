@@ -1006,7 +1006,12 @@ void tTVPMoviePlayer::DrainDecoders()
         videoDecoder_->Drain();
         tTVPMovieFrame frame;
         while (!GetTerminated() && videoDecoder_->Receive(frame))
+        {
             PushPicture(frame);
+            // PushPicture can wait a full frame interval. Refill the device
+            // between delayed frames while the normal decode loop is suspended.
+            DrainAudioBacklog();
+        }
     }
     // 音频的收尾由 DrainAudioQueue/DrainAudioDecoder 在 EOF 时统一处理。
 }
