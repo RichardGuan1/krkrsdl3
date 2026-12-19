@@ -10,6 +10,7 @@
 #include <vector>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <algorithm>
 #include <cstring>
 
@@ -25,6 +26,7 @@
 #include "TVPStorage.h"
 #include "LayerBitmap.h"
 #include "TVPCompositor.h"
+#include "TVPMoviePixels.h"
 
 // --- UTF-8 to UTF-16 helper ---
 static std::wstring to_wide(const ttstr& s)
@@ -299,9 +301,15 @@ class WinVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
 {
     uint32_t ref = 1;
     IMFSourceReader* reader = nullptr;
-    IMFMediaType* videoType = nullptr;
+    using PixelFormat = krkrsdl3::tTVPPixelFormat;
+    PixelFormat videoFormat = PixelFormat::Unknown;
+    int videoStride = 0;
     DWORD videoStreamIdx = (DWORD)-1;
     DWORD audioStreamIdx = (DWORD)-1;
+    UINT32 audioRate = 0, audioBlockAlign = 0;
+    bool audioFinished = false;
+    // SourceReader can deliver samples from the preceding keyframe (100 ns).
+    int64_t audioPrerollUntil = -1, videoPrerollUntil = -1;
     iTVPSoundBuffer* sound = nullptr;
     long audioVolume = 100000;
     long audioBalance = 0;
@@ -345,6 +353,79 @@ class WinVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
     long bmpSize = 0;
     std::vector<uint8_t> rgbaScratch;
 
+    bool SetVideoFormat(IMFMediaType* type)
+    {
+        GUID subtype = GUID_NULL;
+        UINT32 width = 0, height = 0;
+        if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+            FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height)) ||
+            !width || !height || width > INT_MAX / 4u / height)
+            return false;
+
+        // MF RGB24 is a DWORD-aligned BGR bitmap, bottom-up unless specified.
+        int defaultStride = (int)width;
+        if (subtype == MFVideoFormat_RGB24)
+        {
+            videoFormat = PixelFormat::BGR24;
+            defaultStride = -((int)(width * 3 + 3) & ~3);
+        }
+        else if (subtype == MFVideoFormat_I420 || subtype == MFVideoFormat_IYUV)
+            videoFormat = PixelFormat::YUV420P;
+        else if (subtype == MFVideoFormat_NV12)
+            videoFormat = PixelFormat::NV12;
+        else
+            return false;
+
+        videoStride = (INT32)MFGetAttributeUINT32(type, MF_MT_DEFAULT_STRIDE, (UINT32)defaultStride);
+        if (!videoStride)
+            videoStride = defaultStride;
+        const auto pitch = std::abs((int64_t)videoStride);
+        if (pitch > INT_MAX / height)
+            return false;
+        if (videoFormat == PixelFormat::BGR24)
+        {
+            if (pitch < width * 3)
+                return false;
+        }
+        else if (pitch < width || ((width | height | pitch) & 1))
+            return false;
+        vWidth = width;
+        vHeight = height;
+        return true;
+    }
+
+    bool ConvertFrame(BYTE* data, DWORD len)
+    {
+        const int pitch = std::abs(videoStride);
+        const size_t planeSize = (size_t)pitch * vHeight;
+        const bool bgr = videoFormat == PixelFormat::BGR24;
+        if (!data || len < planeSize + (bgr ? 0 : planeSize / 2))
+            return false;
+        if (videoFormat == PixelFormat::NV12)
+        {
+            // Preserve the existing NV12 color conversion.
+            NV12ToRGBA(data, videoStride, vWidth, vHeight, rgbaScratch.data(), vWidth * 4);
+            return true;
+        }
+
+        krkrsdl3::tTVPMovieFrame frame;
+        frame.kind = krkrsdl3::tTVPMovieFrame::tKind::Video;
+        frame.format = videoFormat;
+        frame.width = (int)vWidth;
+        frame.height = (int)vHeight;
+        frame.strides[0] = videoStride;
+        frame.planes[0] = data + (videoStride < 0 ? planeSize - pitch : 0);
+        if (!bgr)
+        {
+            frame.strides[1] = frame.strides[2] = videoStride / 2;
+            frame.planes[1] = data + planeSize;
+            if (videoStride < 0)
+                frame.planes[1] += planeSize / 4 - pitch / 2;
+            frame.planes[2] = frame.planes[1] + planeSize / 4;
+        }
+        return krkrsdl3::TVPConvertFrameToRGBA(frame, rgbaScratch.data(), frame.width * 4);
+    }
+
 public:
     WinVideoPlayer(TVPVideoEventCallback callback, void* ctx) : cb(callback), cbctx(ctx) {}
     ~WinVideoPlayer() { Close(); }
@@ -352,7 +433,7 @@ public:
     // EC_UPDATE 必须在主线程派发（tjsNativeVideoOverlay 会直接操作图层）
     void OnContinuousCallback(tjs_uint64) override
     {
-        if (!notifyEnabled)
+        if (!notifyEnabled || paused)
             return;
         if (layerMode)
         {
@@ -412,13 +493,16 @@ public:
                                  std::chrono::nanoseconds((pts - pacePts) * 100));
         while (running)
         {
-            if (seekTarget >= 0)
+            if (seekTarget >= 0 || !playing)
                 return;
-            if (paused || !playing)
+            if (paused)
             {
-                pacePts = pts;
-                paceWall = std::chrono::steady_clock::now();
-                return;
+                // 保留正在等待的帧，恢复后顺延展示时间。跳转和关闭仍可打断等待。
+                const auto start = std::chrono::steady_clock::now();
+                while (running && playing && paused && seekTarget < 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                due += std::chrono::steady_clock::now() - start;
+                continue;
             }
             now = std::chrono::steady_clock::now();
             if (now >= due)
@@ -477,7 +561,7 @@ public:
                 UINT32 rate = 0, channels = 0;
                 rate = MFGetAttributeUINT32(mt, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
                 channels = MFGetAttributeUINT32(mt, MF_MT_AUDIO_NUM_CHANNELS, 0);
-                if (rate && channels)
+                if (rate && channels && channels <= UINT32_MAX / 2 / rate)
                 {
                     IMFMediaType* pcm = nullptr;
                     MFCreateMediaType(&pcm);
@@ -493,6 +577,8 @@ public:
                     if (SUCCEEDED(hr))
                     {
                         audioStreamIdx = idx;
+                        audioRate = rate;
+                        audioBlockAlign = channels * 2;
                         tTVPWaveFormat fmt = {};
                         fmt.SamplesPerSec = rate;
                         fmt.Channels = channels;
@@ -520,25 +606,40 @@ public:
             }
             else if (major == MFMediaType_Video && videoStreamIdx == (DWORD)-1)
             {
-                IMFMediaType* out = nullptr;
-                MFCreateMediaType(&out);
-                out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                hr = reader->SetCurrentMediaType(idx, nullptr, out);
-                out->Release();
+                // Raw AVI needs no decoder. Asking for NV12 can fail if the
+                // source reader has no transform for the native pixel layout.
+                GUID native = GUID_NULL;
+                mt->GetGUID(MF_MT_SUBTYPE, &native);
+                if (native == MFVideoFormat_RGB24 || native == MFVideoFormat_I420 ||
+                    native == MFVideoFormat_IYUV)
+                    hr = reader->SetCurrentMediaType(idx, nullptr, mt);
+                else
+                {
+                    IMFMediaType* out = nullptr;
+                    hr = MFCreateMediaType(&out);
+                    if (SUCCEEDED(hr))
+                    {
+                        out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                        out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                        hr = reader->SetCurrentMediaType(idx, nullptr, out);
+                        out->Release();
+                    }
+                }
                 if (FAILED(hr))
                 {
-                    TVPConsoleLog("SetCurrentMediaType(NV12) failed: 0x%08X", hr);
+                    TVPConsoleLog("SetCurrentMediaType(video, source 0x%08X) failed: 0x%08X", native.Data1, hr);
                     mt->Release();
                     continue;
                 }
+                IMFMediaType* videoType = nullptr;
                 hr = reader->GetCurrentMediaType(idx, &videoType);
-                if (FAILED(hr) || !videoType)
+                if (FAILED(hr) || !videoType || !SetVideoFormat(videoType))
                 {
+                    if (videoType)
+                        videoType->Release();
                     mt->Release();
                     continue;
                 }
-                MFGetAttributeSize(videoType, MF_MT_FRAME_SIZE, &vWidth, &vHeight);
                 UINT32 num = 0, den = 0;
                 if (SUCCEEDED(MFGetAttributeRatio(videoType, MF_MT_FRAME_RATE, &num, &den)) &&
                     num && den)
@@ -546,9 +647,9 @@ public:
                     vFrameRateNum = num;
                     vFrameRateDen = den;
                 }
+                videoType->Release();
                 videoStreamIdx = idx;
-                if (vWidth > 0 && vHeight > 0)
-                    rgbaScratch.resize(vWidth * vHeight * 4);
+                rgbaScratch.resize(vWidth * vHeight * 4);
             }
             mt->Release();
         }
@@ -611,11 +712,6 @@ public:
             }
             frameCount = 0;
         }
-        if (videoType)
-        {
-            videoType->Release();
-            videoType = nullptr;
-        }
         if (reader)
         {
             reader->Release();
@@ -637,7 +733,7 @@ public:
     // 音频按 sound buffer 余量节流：一次补若干块，避免视频节拍导致欠载
     void PumpAudio()
     {
-        if (!sound || audioStreamIdx == (DWORD)-1 || !running || !playing || paused)
+        if (!sound || audioFinished || audioStreamIdx == (DWORD)-1 || !running || !playing || paused)
             return;
         for (int i = 0; i < 8 && sound->IsBufferValid(); ++i)
         {
@@ -647,6 +743,7 @@ public:
             HRESULT hr = reader->ReadSample(audioStreamIdx, 0, nullptr, &flags, &ts, &s);
             if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
             {
+                audioFinished = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
                 if (s)
                     s->Release();
                 break;
@@ -658,9 +755,20 @@ public:
             {
                 BYTE* p = nullptr;
                 DWORD len = 0;
-                if (SUCCEEDED(b->Lock(&p, nullptr, &len)) && p && len)
+                if (SUCCEEDED(b->Lock(&p, nullptr, &len)))
                 {
-                    sound->AppendBuffer(p, len);
+                    DWORD skip = 0;
+                    if (audioPrerollUntil >= 0 && ts < audioPrerollUntil)
+                    {
+                        const double samples = (double(audioPrerollUntil) - ts) * audioRate / 10000000.0;
+                        skip = samples >= len / audioBlockAlign ? len :
+                               (DWORD)std::ceil(samples) * audioBlockAlign;
+                    }
+                    if (p && skip < len && seekTarget < 0)
+                    {
+                        audioPrerollUntil = -1;
+                        sound->AppendBuffer(p + skip, len - skip);
+                    }
                     b->Unlock();
                 }
                 b->Release();
@@ -669,6 +777,31 @@ public:
         }
         if (!sound->IsPlaying())
             sound->Play();
+    }
+
+    void QueueFrame(int64_t ts)
+    {
+        tTJSCriticalSectionHolder lk(frameMtx);
+        // 转换像素时也可能暂停或跳转，此时不提交旧帧。
+        if (paused || !playing || seekTarget >= 0)
+            return;
+        if (frameCount >= MAX_FRAMES)
+        {
+            readIdx = (readIdx + 1) % MAX_FRAMES;
+            frameCount--;
+        }
+        VideoFrame& f = frames[writeIdx];
+        if (!f.rgba)
+            f.rgba = new uint8_t[vWidth * vHeight * 4];
+        memcpy(f.rgba, rgbaScratch.data(), vWidth * vHeight * 4);
+        f.w = vWidth;
+        f.h = vHeight;
+        f.pts = ts;
+        lastPts = ts;
+        writeIdx = (writeIdx + 1) % MAX_FRAMES;
+        frameCount++;
+        if (vFrameRateNum && vFrameRateDen)
+            pendingFrame = (int)(ts * vFrameRateNum / (10000000LL * vFrameRateDen));
     }
 
     void DecodeThreadProc()
@@ -683,9 +816,12 @@ public:
                 PROPVARIANT var;
                 var.vt = VT_I8;
                 var.hVal.QuadPart = seek;
-                reader->SetCurrentPosition(GUID_NULL, var);
+                const HRESULT result = reader->SetCurrentPosition(GUID_NULL, var);
+                videoPrerollUntil = audioPrerollUntil = SUCCEEDED(result) && seek > 0 ? seek : -1;
+                audioFinished = false;
                 {
                     tTJSCriticalSectionHolder lk(frameMtx);
+                    readIdx = writeIdx;
                     frameCount = 0;
                 }
                 if (sound)
@@ -717,6 +853,19 @@ public:
             {
                 if (sample)
                     sample->Release();
+                // Video EOF can precede the last audible samples. Give the
+                // audio stream a bounded drain, interruptible by playback controls.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                while (sound && running && playing && !paused && seekTarget < 0 &&
+                       std::chrono::steady_clock::now() < deadline)
+                {
+                    PumpAudio();
+                    if (audioFinished && !sound->GetCurrentPlaySamples())
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                if (!running || !playing || paused || seekTarget >= 0)
+                    continue;
                 if (!ended.exchange(true))
                 {
                     playing = false;
@@ -731,6 +880,12 @@ public:
             }
             if (!sample)
                 continue;
+            if (videoPrerollUntil >= 0 && ts < videoPrerollUntil)
+            {
+                sample->Release();
+                continue;
+            }
+            videoPrerollUntil = -1;
 
             // 按 pts 等待展示时刻；期间发生 seek 则丢弃这一帧
             PaceTo(ts);
@@ -750,39 +905,17 @@ public:
             {
                 BYTE* data = nullptr;
                 DWORD len = 0;
-                if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && vWidth)
+                if (SUCCEEDED(buf->Lock(&data, nullptr, &len)))
                 {
-                    int stride = (int)(INT32)MFGetAttributeUINT32(
-                        videoType, MF_MT_DEFAULT_STRIDE, (UINT32)vWidth);
-                    if (!stride)
-                        stride = (int)vWidth;
-                    NV12ToRGBA(data, stride, vWidth, vHeight, rgbaScratch.data(), vWidth * 4);
+                    const bool converted = ConvertFrame(data, len);
                     buf->Unlock();
-
-                    tTJSCriticalSectionHolder lk(frameMtx);
-                    if (frameCount >= MAX_FRAMES)
-                    {
-                        readIdx = (readIdx + 1) % MAX_FRAMES;
-                        frameCount--;
-                    }
-                    VideoFrame& f = frames[writeIdx];
-                    if (!f.rgba)
-                        f.rgba = new uint8_t[vWidth * vHeight * 4];
-                    memcpy(f.rgba, rgbaScratch.data(), vWidth * vHeight * 4);
-                    f.w = vWidth;
-                    f.h = vHeight;
-                    f.pts = ts;
-                    lastPts = ts;
-                    writeIdx = (writeIdx + 1) % MAX_FRAMES;
-                    frameCount++;
+                    if (converted)
+                        QueueFrame(ts);
                 }
                 buf->Release();
             }
             if (sample)
                 sample->Release();
-
-            if (vFrameRateNum && vFrameRateDen)
-                pendingFrame = (int)(ts * vFrameRateNum / (10000000LL * vFrameRateDen));
         }
     }
 
@@ -839,7 +972,10 @@ public:
     }
     void Pause() override
     {
-        paused = true;
+        {
+            tTJSCriticalSectionHolder lk(frameMtx);
+            paused = true;
+        }
         if (sound)
             sound->Pause();
     }

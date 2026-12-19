@@ -342,6 +342,7 @@ public:
             tTVPMemoryStream ms;
             tTVPStringStream writer(&ms, numparams > 0 ? (int)*param[0] : 0);
             getArrayString(objthis, &writer);
+            writer.write((tjs_char)0);
             *result = (const tjs_char*)ms.GetInternalBuffer();
         }
         return TJS_S_OK;

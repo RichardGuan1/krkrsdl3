@@ -295,12 +295,14 @@ void tTVPMoviePlayer::Play()
 
 void tTVPMoviePlayer::Pause()
 {
-    if (!playing_.exchange(false))
-        return;
-
     {
         tTJSUniqueLock lock(clockLock_);
+        if (!playing_.load())
+            return;
+
+        // ClockNow 只在播放中累加经过的时间，切换状态前先保存当前位置。
         basePosition_ = ClockNow();
+        playing_ = false;
         baseTick_ = TVPGetTickCount();
     }
 
@@ -680,6 +682,13 @@ void tTVPMoviePlayer::PushPicture(tTVPMovieFrame& frame)
         return;
     if (frame.width <= 0 || frame.height <= 0)
         return;
+    // Decode all reference frames, but never present the lead-in to a seek.
+    if (videoPrerollUntil_ != TVPMovieNoTime && frame.pts != TVPMovieNoTime)
+    {
+        if (frame.pts + 0.5 < videoPrerollUntil_)
+            return;
+        videoPrerollUntil_ = TVPMovieNoTime;
+    }
 
     // 等到帧环有空位或收到定位/退出请求。
     {
@@ -865,8 +874,19 @@ void tTVPMoviePlayer::AppendAudio(tTVPMovieFrame& frame)
         return;
 
     // 解码器契约：音频输出为 S16 交错、采样率与声道数等于流的声明值。
-    const size_t bytes =
-        size_t(frame.sampleCount) * size_t(frame.channels) * sizeof(int16_t);
+    const size_t frameBytes = size_t(frame.channels) * sizeof(int16_t);
+    size_t skip = 0;
+    if (audioPrerollUntil_ != TVPMovieNoTime && frame.pts != TVPMovieNoTime)
+    {
+        // Trim the leading samples of the block that straddles the target.
+        const double samples = (audioPrerollUntil_ - frame.pts) * frame.sampleRate / TVPMovieMsPerSecond;
+        if (samples >= frame.sampleCount)
+            return;
+        if (samples > 0)
+            skip = size_t(std::ceil(samples));
+        audioPrerollUntil_ = TVPMovieNoTime;
+    }
+    const size_t bytes = (size_t(frame.sampleCount) - skip) * frameBytes;
 
     // 目标是约 1 秒的积压，由解码线程的节流维持；这里只在声卡彻底不消费
     // （设备丢了之类）时兜底，把积压压到 4 秒以内。
@@ -878,7 +898,7 @@ void tTVPMoviePlayer::AppendAudio(tTVPMovieFrame& frame)
 
     // 拼成 50ms 一块再入队：解码器给的帧可能只有 5.8ms，直接往下塞的话
     // 声卡那 8 个缓冲合起来也就几十毫秒，开头很容易欠载成口吃。
-    const uint8_t* src = static_cast<const uint8_t*>(frame.samples[0]);
+    const uint8_t* src = static_cast<const uint8_t*>(frame.samples[0]) + skip * frameBytes;
     const size_t chunk = AudioChunkBytes();
     audioStage_.insert(audioStage_.end(), src, src + bytes);
 
@@ -986,7 +1006,12 @@ void tTVPMoviePlayer::DrainDecoders()
         videoDecoder_->Drain();
         tTVPMovieFrame frame;
         while (!GetTerminated() && videoDecoder_->Receive(frame))
+        {
             PushPicture(frame);
+            // PushPicture can wait a full frame interval. Refill the device
+            // between delayed frames while the normal decode loop is suspended.
+            DrainAudioBacklog();
+        }
     }
     // 音频的收尾由 DrainAudioQueue/DrainAudioDecoder 在 EOF 时统一处理。
 }
@@ -1082,7 +1107,9 @@ void tTVPMoviePlayer::PerformSeek(double positionMs, bool flushAudio)
         return;
 
 
-    demuxer_->Seek(positionMs);
+    const bool positioned = demuxer_->Seek(positionMs);
+    videoPrerollUntil_ = audioPrerollUntil_ =
+        positioned && positionMs > 0.0 ? positionMs : TVPMovieNoTime;
 
     if (videoDecoder_)
         videoDecoder_->Flush();

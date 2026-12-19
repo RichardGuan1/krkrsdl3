@@ -49,6 +49,7 @@ struct tTVPMovieStream
     // 视频
     int width = 0;
     int height = 0;
+    tTVPPixelFormat pixelFormat = tTVPPixelFormat::Unknown;
     int fpsNumerator = 0;
     int fpsDenominator = 0;
     float aspect = 0.0f; // 容器声明的显示宽高比，0 表示未知

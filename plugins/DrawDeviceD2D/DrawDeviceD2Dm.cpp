@@ -42,60 +42,28 @@
 namespace viewstate
 {
 
-//! 每个 Layer 的 TJS 对象对应一个 viewState 字典
-static std::map<iTJSDispatch2*, iTJSDispatch2*> ViewStates;
-
-//! viewState 字典 -> 拥有它的 Layer TJS 对象（setRect 的 objthis 是字典，不是 Layer）
-static std::map<iTJSDispatch2*, iTJSDispatch2*> ViewStateOwners;
-
-//! 取景矩形（key 为原生图层指针）
-struct ViewRect
-{
-    tjs_int X = 0, Y = 0, W = 0, H = 0;
-    tjs_int Type = 0; //!< setRect 的第 5 个参数：该 view 的合成类型
-};
-static std::map<iTJSDispatch2*, ViewRect> ViewRects;
-
-//! 从 TJS 对象取原生图层
-static tTJSNI_BaseLayer* NativeLayer(iTJSDispatch2* obj)
-{
-    if (!obj)
-        return nullptr;
-    tTJSNI_BaseLayer* layer = nullptr;
-    if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE, tTJSNC_Layer::ClassID,
-                                              (iTJSNativeInstance**)&layer)))
-        return nullptr;
-    return layer;
-}
-
-//! viewState.setRect(x, y, x2, y2, type)：记录目标矩形
+// 方法绑定到 viewState 字典。矩形、透明度和顺序共用同一份脚本状态。
 static tjs_error SetRect(tTJSVariant* result, tjs_int numparams, tTJSVariant** param,
                          iTJSDispatch2* objthis)
 {
     if (result)
         result->Clear();
     if (numparams < 4)
-        return TJS_S_OK;
+        return TJS_E_BADPARAMCOUNT;
+    if (!objthis)
+        return TJS_E_INVALIDOBJECT;
 
-    tTJSNI_BaseLayer* layer = NativeLayer(objthis);
-    if (!layer)
+    const tjs_int x = (tjs_int)*param[0];
+    const tjs_int y = (tjs_int)*param[1];
+    const tjs_char* keys[] = {TJS_N("rectX"), TJS_N("rectY"), TJS_N("rectW"), TJS_N("rectH")};
+    const tjs_int values[] = {x, y, (tjs_int)*param[2] - x, (tjs_int)*param[3] - y};
+    for (int i = 0; i < 4; ++i)
     {
-        // 脚本以 layer.viewState.setRect(...) 调用时 objthis 是字典；
-        // 通过字典 -> Layer 的映射找回真正的原生图层
-        auto owner = ViewStateOwners.find(objthis);
-        if (owner != ViewStateOwners.end())
-            layer = NativeLayer(owner->second);
+        tTJSVariant value(values[i]);
+        tjs_error hr = objthis->PropSet(TJS_MEMBERENSURE, keys[i], nullptr, &value, objthis);
+        if (TJS_FAILED(hr))
+            return hr;
     }
-    if (!layer)
-        return TJS_S_OK;
-
-    ViewRect& vr = ViewRects[(iTJSDispatch2*)layer];
-    vr.X = (tjs_int)*param[0];
-    vr.Y = (tjs_int)*param[1];
-    vr.W = (tjs_int)*param[2] - vr.X;
-    vr.H = (tjs_int)*param[3] - vr.Y;
-    if (numparams >= 5)
-        vr.Type = (tjs_int)*param[4];
     return TJS_S_OK;
 }
 
@@ -122,7 +90,7 @@ static iTJSDispatch2* Create()
     iTJSDispatch2* fn = TJSCreateNativeClassMethod(&SetRect);
     if (fn)
     {
-        tTJSVariant fv(fn);
+        tTJSVariant fv(fn, d);
         d->PropSet(TJS_MEMBERENSURE, TJS_N("setRect"), NULL, &fv, d);
         fn->Release();
     }
@@ -139,39 +107,18 @@ static tjs_error GetViewState(tTJSVariant* result, tjs_int /*numparams*/, tTJSVa
     if (!objthis)
         return TJS_S_OK;
 
-    auto it = ViewStates.find(objthis);
-    if (it != ViewStates.end())
-    {
-        *result = it->second;
+    // 状态跟随 Layer 的生命周期，避免全局表保留已关闭窗口的图层。
+    static const tjs_char* key = TJS_N("__krkrD2DViewState");
+    if (TJS_SUCCEEDED(objthis->PropGet(TJS_IGNOREPROP, key, nullptr, result, objthis)))
         return TJS_S_OK;
-    }
 
     iTJSDispatch2* d = Create();
     if (!d)
-        return TJS_S_OK;
-
-    objthis->AddRef();
-    d->AddRef();
-    ViewStates[objthis] = d;
-    ViewStateOwners[d] = objthis;
+        return TJS_E_FAIL;
     *result = d;
-    return TJS_S_OK;
-}
-
-//! 取某个原生图层记录的目标矩形
-static bool GetRect(iTJSDispatch2* layerKey, tjs_int& x, tjs_int& y, tjs_int& w, tjs_int& h,
-                    tjs_int* type = nullptr)
-{
-    auto it = ViewRects.find(layerKey);
-    if (it == ViewRects.end())
-        return false;
-    x = it->second.X;
-    y = it->second.Y;
-    w = it->second.W;
-    h = it->second.H;
-    if (type)
-        *type = it->second.Type;
-    return w > 0 && h > 0;
+    d->Release();
+    return objthis->PropSet(TJS_MEMBERENSURE | TJS_HIDDENMEMBER | TJS_IGNOREPROP,
+                            key, nullptr, result, objthis);
 }
 
 } // namespace viewstate
@@ -877,13 +824,7 @@ static bool GetViewRect(iTVPLayerManager* manager, tjs_int& x, tjs_int& y, tjs_i
     // viewState.order：脚本指定的合成顺序（ZoomView 用 setRootVisible(1,-1) 把地图放到最底层）
     order = getInt(TJS_N("order"), 0);
 
-    bool rectOk = viewstate::GetRect((iTJSDispatch2*)pri, x, y, w, h);
-    if (!rectOk)
-        rectOk = viewstate::GetRect(vs, x, y, w, h);
-    opacity = pri->GetOpacity();
-    visible = pri->GetVisible();
-    if (rectOk)
-        return true;
+    // setRect 和直接写入矩形字段使用相同的坐标。
 
     x = getInt(TJS_N("rectX"), 0);
     y = getInt(TJS_N("rectY"), 0);
@@ -1282,12 +1223,10 @@ void DrawDeviceD2D::RenderFrame()
         if (!it.Src)
             continue;
 
-        tTVPRect dest = it.DestRect;
-        if (dest.left < 0) dest.left = 0;
-        if (dest.top < 0) dest.top = 0;
-        if (dest.right > screenW) dest.right = screenW;
-        if (dest.bottom > screenH) dest.bottom = screenH;
-        if (dest.get_width() <= 0 || dest.get_height() <= 0)
+        // StretchBlt 会按裁切比例调整源矩形。预先截短目标会把整张图挤进可见区域。
+        const tTVPRect& dest = it.DestRect;
+        if (dest.get_width() <= 0 || dest.get_height() <= 0 ||
+            dest.right <= 0 || dest.bottom <= 0 || dest.left >= screenW || dest.top >= screenH)
             continue;
 
         tTVPBBBltMethod method;

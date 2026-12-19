@@ -254,6 +254,8 @@ tTJSBinaryStream* GetLz4Stream(tTJSBinaryStream* orgStream)
     if (m_blockBuff != NULL)
         delete[] m_blockBuff;
     delete orgStream;
+    // 解压刚写完，调用方应和打开普通文件一样从首字节读取。
+    _stream->SetPosition(0);
     return _stream;
 }
 
