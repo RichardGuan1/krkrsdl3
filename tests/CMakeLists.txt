@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.20)
+project(KrkrCoreTests LANGUAGES CXX)
+enable_testing()
+
+set(movie_dir "${CMAKE_CURRENT_LIST_DIR}/../core/media/movie")
+add_executable(movie_pixels movie_pixels.cpp "${movie_dir}/TVPMoviePixels.cpp")
+target_compile_features(movie_pixels PRIVATE cxx_std_17)
+target_include_directories(movie_pixels PRIVATE "${movie_dir}" ../tjs2)
+if(MSVC)
+    target_compile_options(movie_pixels PRIVATE /utf-8)
+endif()
+add_test(NAME movie_pixels COMMAND movie_pixels)
