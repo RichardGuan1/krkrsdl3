@@ -1,0 +1,22 @@
+name: 功能建议
+description: 提议改进运行时、开发工具或构建流程
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 使用场景
+      description: 想完成什么操作？目前在哪一步遇到困难？
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 希望怎样使用
+      description: 可以用一段示例脚本、一条命令或具体操作说明预期效果。
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: 兼容性与替代办法
+      description: 涉及哪些平台或现有工程？现在有没有可行的替代方案？

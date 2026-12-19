@@ -1,0 +1,54 @@
+name: 运行或构建问题
+description: 报告崩溃、兼容性问题、编译失败或测试回归
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有问题。请勿上传游戏本体、未获授权的素材、密钥或含个人信息的日志。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 出错环节
+      options:
+        - 下载、配置或编译
+        - 启动、脚本或插件
+        - 画面、窗口或输入
+        - 声音或影片
+        - 资源或存读档
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本或提交
+      description: 从源码构建时，请在构建仓库分别运行 git rev-parse HEAD 和 git -C cpp rev-parse HEAD。无法获取时说明程序来源。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      placeholder: 操作系统、架构、显卡或编译器版本
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 说明从哪一步开始出错。构建问题请附命令，运行问题可附最小脚本。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期与实际结果
+      description: 如果旧版本可以正常工作，请写明最后一个可用版本。
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: 相关日志
+      description: 保留第一条错误和附近的上下文，隐去本地用户名与私人路径。
+      render: text
