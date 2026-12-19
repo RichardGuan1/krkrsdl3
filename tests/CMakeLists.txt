@@ -10,3 +10,8 @@ if(MSVC)
     target_compile_options(movie_pixels PRIVATE /utf-8)
 endif()
 add_test(NAME movie_pixels COMMAND movie_pixels)
+
+add_executable(theora_headers theora_headers.cpp)
+target_compile_features(theora_headers PRIVATE cxx_std_17)
+target_include_directories(theora_headers PRIVATE "${movie_dir}")
+add_test(NAME theora_headers COMMAND theora_headers)

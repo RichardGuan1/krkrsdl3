@@ -1,6 +1,7 @@
 #include "tjsCommHead.h"
 
 #include "TVPMovieBackend.h"
+#include "TVPMovieTheoraHeaders.h"
 
 extern "C"
 {
@@ -77,26 +78,19 @@ bool tTVPMovieTheoraDecoder::Open(const tTVPMovieStream& stream)
     th_info_init(&info_);
     th_comment_init(&comment_);
 
-    if (stream.extradata.empty())
+    TheoraHeaders headers;
+    if (!SplitTheoraHeaders(stream.extradata, headers))
         return false;
 
-    // FFmpeg 的 Ogg 解复用器把三个头包按顺序拼进 extradata，
-    // th_decode_headerin 会逐个吃掉并把指针往前推。
-    ogg_packet packet;
-    memset(&packet, 0, sizeof(packet));
-    packet.packet = const_cast<unsigned char*>(stream.extradata.data());
-    packet.bytes = static_cast<long>(stream.extradata.size());
-
-    int result = 0;
-    while ((result = th_decode_headerin(&info_, &comment_, &setup_, &packet)) > 0)
+    for (size_t i = 0; i < headers.size(); ++i)
     {
-    }
-
-    // 0 表示头包已全部消费完；负值说明数据不完整或有错。
-    if (result != 0)
-    {
-        Close();
-        return false;
+        ogg_packet packet{};
+        packet.packet = const_cast<unsigned char*>(headers[i].data);
+        packet.bytes = static_cast<long>(headers[i].size);
+        packet.b_o_s = (i == 0);
+        packet.packetno = i;
+        if (th_decode_headerin(&info_, &comment_, &setup_, &packet) <= 0)
+            return false;
     }
 
     picX_ = static_cast<int>(info_.pic_x);

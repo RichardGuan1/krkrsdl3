@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "Platform.h" // TVPGetTickCount
+#include "PlatformAutoTest.h"
 #include "TVPMovieBackend.h"
 #include "TVPMovieDecoder.h"
 #include "TVPMovieIO.h"
@@ -197,6 +198,9 @@ bool tTVPMoviePlayer::OpenStreams()
 
         if (videoDecoder_)
         {
+            if (TVPAutoTestActive())
+                TVPConsoleLog("Movie: demuxer=%s video=%s codec=%s", demuxer_->Name(),
+                              videoDecoder_->Name(), stream.codec.c_str());
             videoStreamId_ = stream.id;
             codedWidth_ = stream.width;
             codedHeight_ = stream.height;
