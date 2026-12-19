@@ -307,6 +307,7 @@ class WinVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
     DWORD videoStreamIdx = (DWORD)-1;
     DWORD audioStreamIdx = (DWORD)-1;
     UINT32 audioRate = 0, audioBlockAlign = 0;
+    bool audioFinished = false;
     // SourceReader can deliver samples from the preceding keyframe (100 ns).
     int64_t audioPrerollUntil = -1, videoPrerollUntil = -1;
     iTVPSoundBuffer* sound = nullptr;
@@ -732,7 +733,7 @@ public:
     // 音频按 sound buffer 余量节流：一次补若干块，避免视频节拍导致欠载
     void PumpAudio()
     {
-        if (!sound || audioStreamIdx == (DWORD)-1 || !running || !playing || paused)
+        if (!sound || audioFinished || audioStreamIdx == (DWORD)-1 || !running || !playing || paused)
             return;
         for (int i = 0; i < 8 && sound->IsBufferValid(); ++i)
         {
@@ -742,6 +743,7 @@ public:
             HRESULT hr = reader->ReadSample(audioStreamIdx, 0, nullptr, &flags, &ts, &s);
             if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
             {
+                audioFinished = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
                 if (s)
                     s->Release();
                 break;
@@ -816,6 +818,7 @@ public:
                 var.hVal.QuadPart = seek;
                 const HRESULT result = reader->SetCurrentPosition(GUID_NULL, var);
                 videoPrerollUntil = audioPrerollUntil = SUCCEEDED(result) && seek > 0 ? seek : -1;
+                audioFinished = false;
                 {
                     tTJSCriticalSectionHolder lk(frameMtx);
                     readIdx = writeIdx;
@@ -850,6 +853,19 @@ public:
             {
                 if (sample)
                     sample->Release();
+                // Video EOF can precede the last audible samples. Give the
+                // audio stream a bounded drain, interruptible by playback controls.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                while (sound && running && playing && !paused && seekTarget < 0 &&
+                       std::chrono::steady_clock::now() < deadline)
+                {
+                    PumpAudio();
+                    if (audioFinished && !sound->GetCurrentPlaySamples())
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                if (!running || !playing || paused || seekTarget >= 0)
+                    continue;
                 if (!ended.exchange(true))
                 {
                     playing = false;
