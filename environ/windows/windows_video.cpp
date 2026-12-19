@@ -25,6 +25,7 @@
 #include "TVPStorage.h"
 #include "LayerBitmap.h"
 #include "TVPCompositor.h"
+#include "TVPMoviePixels.h"
 
 // --- UTF-8 to UTF-16 helper ---
 static std::wstring to_wide(const ttstr& s)
@@ -299,7 +300,9 @@ class WinVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
 {
     uint32_t ref = 1;
     IMFSourceReader* reader = nullptr;
-    IMFMediaType* videoType = nullptr;
+    using PixelFormat = krkrsdl3::tTVPPixelFormat;
+    PixelFormat videoFormat = PixelFormat::Unknown;
+    int videoStride = 0;
     DWORD videoStreamIdx = (DWORD)-1;
     DWORD audioStreamIdx = (DWORD)-1;
     iTVPSoundBuffer* sound = nullptr;
@@ -344,6 +347,79 @@ class WinVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
     tTVPBaseTexture* bmp[2] = {};
     long bmpSize = 0;
     std::vector<uint8_t> rgbaScratch;
+
+    bool SetVideoFormat(IMFMediaType* type)
+    {
+        GUID subtype = GUID_NULL;
+        UINT32 width = 0, height = 0;
+        if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+            FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height)) ||
+            !width || !height || width > INT_MAX / 4u / height)
+            return false;
+
+        // MF RGB24 is a DWORD-aligned BGR bitmap, bottom-up unless specified.
+        int defaultStride = (int)width;
+        if (subtype == MFVideoFormat_RGB24)
+        {
+            videoFormat = PixelFormat::BGR24;
+            defaultStride = -((int)(width * 3 + 3) & ~3);
+        }
+        else if (subtype == MFVideoFormat_I420 || subtype == MFVideoFormat_IYUV)
+            videoFormat = PixelFormat::YUV420P;
+        else if (subtype == MFVideoFormat_NV12)
+            videoFormat = PixelFormat::NV12;
+        else
+            return false;
+
+        videoStride = (INT32)MFGetAttributeUINT32(type, MF_MT_DEFAULT_STRIDE, (UINT32)defaultStride);
+        if (!videoStride)
+            videoStride = defaultStride;
+        const auto pitch = std::abs((int64_t)videoStride);
+        if (pitch > INT_MAX / height)
+            return false;
+        if (videoFormat == PixelFormat::BGR24)
+        {
+            if (pitch < width * 3)
+                return false;
+        }
+        else if (pitch < width || ((width | height | pitch) & 1))
+            return false;
+        vWidth = width;
+        vHeight = height;
+        return true;
+    }
+
+    bool ConvertFrame(BYTE* data, DWORD len)
+    {
+        const int pitch = std::abs(videoStride);
+        const size_t planeSize = (size_t)pitch * vHeight;
+        const bool bgr = videoFormat == PixelFormat::BGR24;
+        if (!data || len < planeSize + (bgr ? 0 : planeSize / 2))
+            return false;
+        if (videoFormat == PixelFormat::NV12)
+        {
+            // Preserve the existing NV12 color conversion.
+            NV12ToRGBA(data, videoStride, vWidth, vHeight, rgbaScratch.data(), vWidth * 4);
+            return true;
+        }
+
+        krkrsdl3::tTVPMovieFrame frame;
+        frame.kind = krkrsdl3::tTVPMovieFrame::tKind::Video;
+        frame.format = videoFormat;
+        frame.width = (int)vWidth;
+        frame.height = (int)vHeight;
+        frame.strides[0] = videoStride;
+        frame.planes[0] = data + (videoStride < 0 ? planeSize - pitch : 0);
+        if (!bgr)
+        {
+            frame.strides[1] = frame.strides[2] = videoStride / 2;
+            frame.planes[1] = data + planeSize;
+            if (videoStride < 0)
+                frame.planes[1] += planeSize / 4 - pitch / 2;
+            frame.planes[2] = frame.planes[1] + planeSize / 4;
+        }
+        return krkrsdl3::TVPConvertFrameToRGBA(frame, rgbaScratch.data(), frame.width * 4);
+    }
 
 public:
     WinVideoPlayer(TVPVideoEventCallback callback, void* ctx) : cb(callback), cbctx(ctx) {}
@@ -523,25 +599,40 @@ public:
             }
             else if (major == MFMediaType_Video && videoStreamIdx == (DWORD)-1)
             {
-                IMFMediaType* out = nullptr;
-                MFCreateMediaType(&out);
-                out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                hr = reader->SetCurrentMediaType(idx, nullptr, out);
-                out->Release();
+                // Raw AVI needs no decoder. Asking for NV12 can fail if the
+                // source reader has no transform for the native pixel layout.
+                GUID native = GUID_NULL;
+                mt->GetGUID(MF_MT_SUBTYPE, &native);
+                if (native == MFVideoFormat_RGB24 || native == MFVideoFormat_I420 ||
+                    native == MFVideoFormat_IYUV)
+                    hr = reader->SetCurrentMediaType(idx, nullptr, mt);
+                else
+                {
+                    IMFMediaType* out = nullptr;
+                    hr = MFCreateMediaType(&out);
+                    if (SUCCEEDED(hr))
+                    {
+                        out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                        out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                        hr = reader->SetCurrentMediaType(idx, nullptr, out);
+                        out->Release();
+                    }
+                }
                 if (FAILED(hr))
                 {
-                    TVPConsoleLog("SetCurrentMediaType(NV12) failed: 0x%08X", hr);
+                    TVPConsoleLog("SetCurrentMediaType(video, source 0x%08X) failed: 0x%08X", native.Data1, hr);
                     mt->Release();
                     continue;
                 }
+                IMFMediaType* videoType = nullptr;
                 hr = reader->GetCurrentMediaType(idx, &videoType);
-                if (FAILED(hr) || !videoType)
+                if (FAILED(hr) || !videoType || !SetVideoFormat(videoType))
                 {
+                    if (videoType)
+                        videoType->Release();
                     mt->Release();
                     continue;
                 }
-                MFGetAttributeSize(videoType, MF_MT_FRAME_SIZE, &vWidth, &vHeight);
                 UINT32 num = 0, den = 0;
                 if (SUCCEEDED(MFGetAttributeRatio(videoType, MF_MT_FRAME_RATE, &num, &den)) &&
                     num && den)
@@ -549,9 +640,9 @@ public:
                     vFrameRateNum = num;
                     vFrameRateDen = den;
                 }
+                videoType->Release();
                 videoStreamIdx = idx;
-                if (vWidth > 0 && vHeight > 0)
-                    rgbaScratch.resize(vWidth * vHeight * 4);
+                rgbaScratch.resize(vWidth * vHeight * 4);
             }
             mt->Release();
         }
@@ -613,11 +704,6 @@ public:
                 frames[i].rgba = nullptr;
             }
             frameCount = 0;
-        }
-        if (videoType)
-        {
-            videoType->Release();
-            videoType = nullptr;
         }
         if (reader)
         {
@@ -778,16 +864,12 @@ public:
             {
                 BYTE* data = nullptr;
                 DWORD len = 0;
-                if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && vWidth)
+                if (SUCCEEDED(buf->Lock(&data, nullptr, &len)))
                 {
-                    int stride = (int)(INT32)MFGetAttributeUINT32(
-                        videoType, MF_MT_DEFAULT_STRIDE, (UINT32)vWidth);
-                    if (!stride)
-                        stride = (int)vWidth;
-                    NV12ToRGBA(data, stride, vWidth, vHeight, rgbaScratch.data(), vWidth * 4);
+                    const bool converted = ConvertFrame(data, len);
                     buf->Unlock();
-
-                    QueueFrame(ts);
+                    if (converted)
+                        QueueFrame(ts);
                 }
                 buf->Release();
             }
