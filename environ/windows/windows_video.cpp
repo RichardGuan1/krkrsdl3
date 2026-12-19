@@ -10,6 +10,7 @@
 #include <vector>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <algorithm>
 #include <cstring>
 
@@ -305,6 +306,9 @@ class WinVideoPlayer : public OverlayVideoPlayer, public LayerVideoPlayer,
     int videoStride = 0;
     DWORD videoStreamIdx = (DWORD)-1;
     DWORD audioStreamIdx = (DWORD)-1;
+    UINT32 audioRate = 0, audioBlockAlign = 0;
+    // SourceReader can deliver samples from the preceding keyframe (100 ns).
+    int64_t audioPrerollUntil = -1, videoPrerollUntil = -1;
     iTVPSoundBuffer* sound = nullptr;
     long audioVolume = 100000;
     long audioBalance = 0;
@@ -556,7 +560,7 @@ public:
                 UINT32 rate = 0, channels = 0;
                 rate = MFGetAttributeUINT32(mt, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
                 channels = MFGetAttributeUINT32(mt, MF_MT_AUDIO_NUM_CHANNELS, 0);
-                if (rate && channels)
+                if (rate && channels && channels <= UINT32_MAX / 2 / rate)
                 {
                     IMFMediaType* pcm = nullptr;
                     MFCreateMediaType(&pcm);
@@ -572,6 +576,8 @@ public:
                     if (SUCCEEDED(hr))
                     {
                         audioStreamIdx = idx;
+                        audioRate = rate;
+                        audioBlockAlign = channels * 2;
                         tTVPWaveFormat fmt = {};
                         fmt.SamplesPerSec = rate;
                         fmt.Channels = channels;
@@ -747,9 +753,20 @@ public:
             {
                 BYTE* p = nullptr;
                 DWORD len = 0;
-                if (SUCCEEDED(b->Lock(&p, nullptr, &len)) && p && len)
+                if (SUCCEEDED(b->Lock(&p, nullptr, &len)))
                 {
-                    sound->AppendBuffer(p, len);
+                    DWORD skip = 0;
+                    if (audioPrerollUntil >= 0 && ts < audioPrerollUntil)
+                    {
+                        const double samples = (double(audioPrerollUntil) - ts) * audioRate / 10000000.0;
+                        skip = samples >= len / audioBlockAlign ? len :
+                               (DWORD)std::ceil(samples) * audioBlockAlign;
+                    }
+                    if (p && skip < len && seekTarget < 0)
+                    {
+                        audioPrerollUntil = -1;
+                        sound->AppendBuffer(p + skip, len - skip);
+                    }
                     b->Unlock();
                 }
                 b->Release();
@@ -797,9 +814,11 @@ public:
                 PROPVARIANT var;
                 var.vt = VT_I8;
                 var.hVal.QuadPart = seek;
-                reader->SetCurrentPosition(GUID_NULL, var);
+                const HRESULT result = reader->SetCurrentPosition(GUID_NULL, var);
+                videoPrerollUntil = audioPrerollUntil = SUCCEEDED(result) && seek > 0 ? seek : -1;
                 {
                     tTJSCriticalSectionHolder lk(frameMtx);
+                    readIdx = writeIdx;
                     frameCount = 0;
                 }
                 if (sound)
@@ -845,6 +864,12 @@ public:
             }
             if (!sample)
                 continue;
+            if (videoPrerollUntil >= 0 && ts < videoPrerollUntil)
+            {
+                sample->Release();
+                continue;
+            }
+            videoPrerollUntil = -1;
 
             // 按 pts 等待展示时刻；期间发生 seek 则丢弃这一帧
             PaceTo(ts);

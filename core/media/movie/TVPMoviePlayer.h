@@ -204,6 +204,9 @@ private:
     std::atomic<bool> ended_{false};
     std::atomic<bool> drained_{false};
     std::atomic<double> pendingSeek_{TVPMovieNoTime};
+    // Decode thread only. A demuxer can seek back to a preceding keyframe.
+    double videoPrerollUntil_ = TVPMovieNoTime;
+    double audioPrerollUntil_ = TVPMovieNoTime;
     // 解码线程每真正应用完一次定位就 +1。Seek() 靠它把「清空解码状态」
     // 变成同步语义：返回时 demuxer / 解码器 / 声卡一定已经是干净的。
     std::atomic<unsigned> seekDone_{0};
