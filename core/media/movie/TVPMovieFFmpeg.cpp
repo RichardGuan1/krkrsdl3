@@ -15,6 +15,7 @@ extern "C"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 
 #include "Platform.h"
 #include "PlatformMutex.h"
@@ -283,6 +284,17 @@ public:
 
 private:
     void Dispose();
+    int ReadOggPacket();
+    void ClearOggPackets();
+
+    struct FreePacket
+    {
+        void operator()(AVPacket* p) const { av_packet_free(&p); }
+    };
+    using PacketPtr = std::unique_ptr<AVPacket, FreePacket>;
+    std::deque<PacketPtr> oggVideo_, oggAudio_;
+    size_t oggBytes_ = 0;
+    bool interleaveOgg_ = false;
 
     static int ReadCallback(void* opaque, uint8_t* buffer, int size);
     static int64_t SeekCallback(void* opaque, int64_t offset, int whence);
@@ -415,6 +427,17 @@ bool tTVPMovieFFmpegDemuxer::Open(tTVPMovieIO* io)
         streams_.push_back(std::move(stream));
     }
 
+    if (inputFormat->name && std::strcmp(inputFormat->name, "ogg") == 0)
+    {
+        bool audio = false, video = false;
+        for (const auto& stream : streams_)
+        {
+            audio |= stream.IsAudio();
+            video |= stream.IsVideo();
+        }
+        interleaveOgg_ = audio && video;
+    }
+
     if (format_->duration != AV_NOPTS_VALUE && format_->duration > 0)
         duration_ = double(format_->duration) * TVPMovieMsPerSecond / AV_TIME_BASE;
 
@@ -447,6 +470,8 @@ bool tTVPMovieFFmpegDemuxer::Open(tTVPMovieIO* io)
 
 void tTVPMovieFFmpegDemuxer::Dispose()
 {
+    ClearOggPackets();
+    interleaveOgg_ = false;
     if (packet_)
     {
         av_packet_free(&packet_);
@@ -471,6 +496,56 @@ void tTVPMovieFFmpegDemuxer::Dispose()
     io_ = nullptr;
 }
 
+void tTVPMovieFFmpegDemuxer::ClearOggPackets()
+{
+    oggVideo_.clear();
+    oggAudio_.clear();
+    oggBytes_ = 0;
+}
+
+int tTVPMovieFFmpegDemuxer::ReadOggPacket()
+{
+    // Ogg pages can contain a second of consecutive video. Reading them
+    // straight into the picture queue blocks access to the next audio page.
+    // Bound lookahead even if one stream ends early or has a long gap.
+    while (!aborted_ && (oggVideo_.empty() || oggAudio_.empty()) &&
+           oggVideo_.size() + oggAudio_.size() < 128 && oggBytes_ < 8 * 1024 * 1024)
+    {
+        const int result = av_read_frame(format_, packet_);
+        if (result < 0)
+        {
+            if (oggVideo_.empty() && oggAudio_.empty())
+                return result;
+            break;
+        }
+        if (static_cast<unsigned>(packet_->stream_index) >= format_->nb_streams)
+            return AVERROR_INVALIDDATA;
+        const auto type = format_->streams[packet_->stream_index]->codecpar->codec_type;
+        if (type != AVMEDIA_TYPE_VIDEO && type != AVMEDIA_TYPE_AUDIO)
+            return 0;
+        PacketPtr saved(av_packet_alloc());
+        if (!saved)
+            return AVERROR(ENOMEM);
+        oggBytes_ += packet_->size;
+        av_packet_move_ref(saved.get(), packet_);
+        (type == AVMEDIA_TYPE_VIDEO ? oggVideo_ : oggAudio_).push_back(std::move(saved));
+    }
+    if (aborted_)
+        return AVERROR_EXIT;
+
+    // Merge only the two queue heads so decoder input order never changes.
+    auto time = [this](const PacketPtr& p) {
+        return ToMilliseconds(p->pts, format_->streams[p->stream_index]->time_base);
+    };
+    const bool takeAudio = oggVideo_.empty() ||
+        (!oggAudio_.empty() && time(oggAudio_.front()) <= time(oggVideo_.front()));
+    auto& queue = takeAudio ? oggAudio_ : oggVideo_;
+    av_packet_move_ref(packet_, queue.front().get());
+    oggBytes_ -= packet_->size;
+    queue.pop_front();
+    return 0;
+}
+
 bool tTVPMovieFFmpegDemuxer::Read(tTVPMoviePacket& packet)
 {
     packet = tTVPMoviePacket();
@@ -480,7 +555,7 @@ bool tTVPMovieFFmpegDemuxer::Read(tTVPMoviePacket& packet)
 
     av_packet_unref(packet_);
 
-    const int result = av_read_frame(format_, packet_);
+    const int result = interleaveOgg_ ? ReadOggPacket() : av_read_frame(format_, packet_);
     if (result == AVERROR(EAGAIN))
     {
         // 非阻塞读暂时没有数据：不是结尾，交回一个空包让调用方继续转。
@@ -523,6 +598,10 @@ bool tTVPMovieFFmpegDemuxer::Seek(double positionMs)
     if (format_ == nullptr)
         return false;
 
+    // Give Ogg a preceding page to recover Vorbis timestamps. The player
+    // decodes preroll and trims both streams to the original target.
+    if (interleaveOgg_)
+        positionMs = std::max(0.0, positionMs - TVPMovieMsPerSecond);
     const int64_t timestamp =
         av_rescale_q(static_cast<int64_t>(positionMs + startTime_), AVRational{1, 1000},
                      AV_TIME_BASE_Q);
@@ -530,6 +609,7 @@ bool tTVPMovieFFmpegDemuxer::Seek(double positionMs)
     if (av_seek_frame(format_, -1, timestamp, AVSEEK_FLAG_BACKWARD) < 0)
         return false;
 
+    ClearOggPackets();
     if (packet_)
         av_packet_unref(packet_);
 

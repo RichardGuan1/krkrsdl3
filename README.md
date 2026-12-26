@@ -31,7 +31,7 @@ cmake -P tests/check_sources.cmake
 
 ## 测试和反馈
 
-只检查影片像素转换时，从本仓库根目录运行以下命令。需要 CMake 3.20+ 和 C++17 编译器，无需下载引擎依赖。
+检查影片像素转换和 Theora 头包拆分时，从本仓库根目录运行以下命令。需要 CMake 3.20+ 和 C++17 编译器，无需下载引擎依赖。
 
 ```sh
 cmake -S tests -B out/tests -DCMAKE_BUILD_TYPE=Release

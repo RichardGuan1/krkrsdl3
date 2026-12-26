@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   pixels:
-    name: Movie pixels (${{ matrix.os }})
+    name: Movie tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
